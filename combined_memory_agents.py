@@ -42,11 +42,13 @@ MODEL_NAME = "openai/gpt-oss-20b"
 SUMMARY_TRIGGER = 6  # summarize when the thread holds more than this many messages
 
 
-def make_llm(temperature: float) -> ChatGroq:
-    return ChatGroq(model=MODEL_NAME, temperature=temperature)
+def make_llm(temperature: float, streaming: bool = False) -> ChatGroq:
+    return ChatGroq(model=MODEL_NAME, temperature=temperature, streaming=streaming)
 
 
-chat_llm = make_llm(0.5)       # answers and summaries
+# streaming=True makes the LLM emit tokens while graph.stream(stream_mode="messages") runs,
+# even though the nodes call .invoke().
+chat_llm = make_llm(0.5, streaming=True)   # answers and summaries
 memory_llm = make_llm(0)       # LTM extraction (structured output)
 
 

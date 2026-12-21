@@ -1,20 +1,26 @@
 """
-NiceGUI front end for the combined memory agent.
+NiceGUI front end for the combined memory agent, with live token streaming.
 
 Layout:
-  - Left drawer : user id, New thread button, list of past threads (ChatGPT-style)
-  - Centre      : chat conversation and input box
-  - Right drawer: STM panel (summary + thread window), LTM panel (stored user facts),
-                  node trace (which graph nodes ran for each turn)
+  - Left drawer : user id, New thread button, past threads (ChatGPT-style)
+  - Centre      : live pipeline of graph nodes, chat with streamed AI replies
+  - Right drawer: STM (summary + progress to the summarization trigger),
+                  LTM (stored facts, new ones glow), node trace history
+
+Streaming:
+  graph.stream(..., stream_mode=["updates", "messages"]) is run in a worker thread.
+  - "updates" events tell us which node started, so the pipeline chips light up.
+  - "messages" events carry LLM tokens; only tokens from the `chat` node are shown.
+  Events are passed to the UI through a queue.
 
 Run:
   python nicegui_chat.py   then open http://localhost:8080
-
-The agent itself lives in combined_memory_agents.py; this file only drives it.
 """
 
 import asyncio
+import queue
 import threading
+import time
 import uuid
 from collections import deque
 from contextlib import ExitStack
@@ -25,42 +31,128 @@ from nicegui import ui
 
 from combined_memory_agents import (
     DB_URI,
+    SUMMARY_TRIGGER,
     PostgresSaver,
     PostgresStore,
     build_graph,
 )
 
-# Shared backend objects, created once in init_backend().
+# ----------------------------------------------------------------------------
+# Constants
+# ----------------------------------------------------------------------------
+PIPELINE = ["remember", "chat", "check_summary", "summarize"]
+PIPELINE_LABELS = {
+    "remember": "🧠 remember",
+    "chat": "💬 chat",
+    "check_summary": "📏 check",
+    "summarize": "🗜️ summarize",
+}
+
+CSS = """
+body {
+  background:
+    radial-gradient(1100px 600px at 0% -10%, rgba(99,102,241,.35), transparent 60%),
+    radial-gradient(900px 500px at 105% 0%, rgba(6,182,212,.30), transparent 55%),
+    #0b1120;
+  color: #e2e8f0;
+}
+.glass {
+  background: rgba(15,23,42,.55);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(148,163,184,.22);
+  border-radius: 16px;
+}
+.node-chip {
+  transition: all .35s ease;
+  border-radius: 9999px;
+  padding: 5px 12px;
+  font-size: 12px;
+  background: #1e293b;
+  color: #94a3b8;
+  border: 1px solid #334155;
+}
+.node-chip.active {
+  background: linear-gradient(90deg,#7c3aed,#06b6d4);
+  color: #fff;
+  box-shadow: 0 0 18px rgba(124,58,237,.65);
+  transform: scale(1.07);
+}
+.node-chip.done {
+  background: #14532d;
+  color: #bbf7d0;
+  border-color: #166534;
+}
+.typing span {
+  display: inline-block; width: 7px; height: 7px; margin: 0 3px;
+  border-radius: 50%; background: #a5b4fc;
+  animation: bounce 1.2s infinite;
+}
+.typing span:nth-child(2) { animation-delay: .2s; }
+.typing span:nth-child(3) { animation-delay: .4s; }
+@keyframes bounce {
+  0%, 80%, 100% { opacity: .25; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-4px); }
+}
+.caret::after {
+  content: '▋'; margin-left: 2px; color: #a5b4fc;
+  animation: blink 1s steps(2) infinite;
+}
+@keyframes blink { 50% { opacity: 0; } }
+.fact-new {
+  border-left: 4px solid #22c55e !important;
+  animation: glow 1.6s ease;
+}
+@keyframes glow {
+  0% { box-shadow: 0 0 0 rgba(34,197,94,0); }
+  30% { box-shadow: 0 0 24px rgba(34,197,94,.55); }
+  100% { box-shadow: 0 0 0 rgba(34,197,94,0); }
+}
+.q-message-sent .q-message-text {
+  background: linear-gradient(135deg,#7c3aed,#2563eb) !important;
+  color: #fff !important;
+  border-radius: 18px 18px 4px 18px;
+}
+.q-message-received .q-message-text {
+  background: rgba(30,41,59,.85) !important;
+  color: #e2e8f0 !important;
+  border: 1px solid rgba(148,163,184,.2);
+  border-radius: 18px 18px 18px 4px;
+}
+.q-message-name { color: #a5b4fc !important; }
+.gradient-title {
+  background: linear-gradient(90deg,#a78bfa,#22d3ee);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+"""
+ui.add_css(CSS, shared=True)  # module-level call: must be shared so every page gets the styles
+
+# ----------------------------------------------------------------------------
+# Backend (opened once at startup)
+# ----------------------------------------------------------------------------
 stack = ExitStack()
 store: PostgresStore = None
 checkpointer: PostgresSaver = None
 graph = None
-graph_lock = threading.Lock()  # Postgres connections are not thread-safe to share concurrently
+graph_lock = threading.Lock()  # Postgres connections must not be used by two threads at once
 
-# In-memory trace of recent turns per thread (the graph does not persist this).
-traces: dict[str, deque] = {}
+traces: dict[str, deque] = {}  # recent turns per thread (kept in memory only)
 
 
 def init_backend() -> None:
     global store, checkpointer, graph
     store = stack.enter_context(PostgresStore.from_conn_string(DB_URI))
     checkpointer = stack.enter_context(PostgresSaver.from_conn_string(DB_URI))
-    store.setup()          # safe to repeat
-    checkpointer.setup()   # safe to repeat
+    store.setup()
+    checkpointer.setup()
     graph = build_graph(store, checkpointer)
 
 
-# ----------------------------------------------------------------------------
-# Data access helpers (sync; always called from a worker thread for graph/DB work)
-# ----------------------------------------------------------------------------
 def ltm_facts(user_id: str) -> dict[str, str]:
-    """Return {memory_key: text} for the user's long-term facts."""
     items = store.search(("user", user_id, "details"))
     return {it.key: it.value.get("data", "") for it in items}
 
 
 def list_threads(user_id: str) -> list[dict]:
-    """Thread registry kept in the store, newest first."""
     items = store.search(("user", user_id, "threads"))
     rows = [{"thread_id": it.key, **it.value} for it in items]
     return sorted(rows, key=lambda r: r.get("updated", ""), reverse=True)
@@ -70,11 +162,7 @@ def register_thread(user_id: str, thread_id: str, first_text: str) -> None:
     ns = ("user", user_id, "threads")
     existing = store.get(ns, thread_id)
     title = existing.value.get("title") if existing else first_text[:60]
-    store.put(
-        ns,
-        thread_id,
-        {"title": title, "updated": datetime.now().isoformat(timespec="seconds")},
-    )
+    store.put(ns, thread_id, {"title": title, "updated": datetime.now().isoformat(timespec="seconds")})
 
 
 def thread_state(user_id: str, thread_id: str) -> dict:
@@ -82,37 +170,49 @@ def thread_state(user_id: str, thread_id: str) -> dict:
     return graph.get_state(config).values or {}
 
 
-def run_turn(user_id: str, thread_id: str, text: str) -> dict:
-    """Run one chat turn through the graph, recording which nodes ran and what changed."""
+def stream_turn(user_id: str, thread_id: str, text: str, events: queue.Queue) -> None:
+    """
+    Runs in a worker thread. Pushes events to `events`:
+      ("node", name)      a graph node started
+      ("token", text)     one streamed token from the chat node
+      ("done", result)    the turn finished
+      ("error", message)  something failed
+    """
     config = {"configurable": {"thread_id": thread_id, "user_id": user_id}}
-    facts_before = ltm_facts(user_id)
+    try:
+        facts_before = ltm_facts(user_id)
+        trace: list[str] = []
 
-    trace: list[str] = []
-    answer = ""
-    with graph_lock:
-        for event in graph.stream(
-            {"messages": [{"role": "user", "content": text}]},
-            config,
-            stream_mode="updates",
-        ):
-            for node_name, output in event.items():
-                trace.append(node_name)
-                if node_name == "chat" and output:
-                    answer = output.get("answer_eng", answer)
+        with graph_lock:
+            for mode, chunk in graph.stream(
+                {"messages": [{"role": "user", "content": text}]},
+                config,
+                stream_mode=["updates", "messages"],
+            ):
+                if mode == "updates":
+                    for node_name in chunk:
+                        trace.append(node_name)
+                        events.put(("node", node_name))
+                else:  # "messages": (message_chunk, metadata)
+                    token, meta = chunk
+                    if meta.get("langgraph_node") == "chat" and isinstance(token.content, str) and token.content:
+                        events.put(("token", token.content))
 
-    facts_after = ltm_facts(user_id)
-    new_keys = set(facts_after) - set(facts_before)
-    state = thread_state(user_id, thread_id)
-
-    return {
-        "answer": answer,
-        "trace": trace,
-        "new_facts": {k: facts_after[k] for k in new_keys},
-        "facts": facts_after,
-        "summary": state.get("summary", ""),
-        "messages": state.get("messages", []),
-        "summarized": "summarize" in trace,
-    }
+        facts_after = ltm_facts(user_id)
+        state = thread_state(user_id, thread_id)
+        events.put((
+            "done",
+            {
+                "trace": trace,
+                "summarized": "summarize" in trace,
+                "facts": facts_after,
+                "new_facts": set(facts_after) - set(facts_before),
+                "summary": state.get("summary", ""),
+                "messages": state.get("messages", []),
+            },
+        ))
+    except Exception as exc:
+        events.put(("error", str(exc)))
 
 
 # ----------------------------------------------------------------------------
@@ -124,89 +224,136 @@ def new_thread_id() -> str:
 
 @ui.page("/")
 async def index():
-    ui.dark_mode(False)
-    session = {"user_id": "u1", "thread_id": new_thread_id()}
+    session = {"user_id": "u1", "thread_id": new_thread_id(), "busy": False}
 
     # ---------------- Left drawer: users and threads ----------------
-    with ui.left_drawer(value=True).classes("bg-gray-50 p-3"):
-        ui.label("Memory Chat").classes("text-lg font-bold")
-        user_input = ui.input("User ID", value=session["user_id"]).classes("w-full")
-        ui.button("New thread", icon="add", on_click=lambda: new_thread()).classes("w-full")
-        ui.label("Threads").classes("text-sm text-gray-500 mt-3")
+    with ui.left_drawer(value=True).classes("glass m-3 p-4 w-72"):
+        ui.label("Memory Chat").classes("text-2xl font-black gradient-title")
+        ui.label("short-term + long-term memory, live").classes("text-xs text-slate-400 mb-3")
+        user_input = ui.input("User ID", value=session["user_id"]).classes("w-full").props("outlined dark dense")
+        ui.button("New thread", icon="auto_awesome", on_click=lambda: new_thread()).classes(
+            "w-full mt-2"
+        ).props("unelevated color=deep-purple-6 no-caps")
+        ui.label("Threads").classes("text-xs uppercase tracking-widest text-slate-400 mt-4")
         threads_box = ui.column().classes("w-full gap-1")
 
     # ---------------- Right drawer: STM / LTM / trace ----------------
-    with ui.right_drawer(value=True, top_corner=False).classes("bg-gray-50 p-3 w-96"):
-        ui.label("Short-term memory (STM)").classes("font-bold")
-        stm_count = ui.label("").classes("text-xs text-gray-500")
-        stm_summary = ui.markdown("").classes("text-sm")
-        stm_window = ui.column().classes("w-full gap-0 text-xs")
+    with ui.right_drawer(value=True).classes("glass m-3 p-4 w-96"):
+        ui.label("Short-term memory").classes("font-bold text-violet-300")
+        stm_count = ui.label("").classes("text-xs text-slate-400")
+        stm_progress = ui.linear_progress(value=0, show_value=False).props("color=deep-purple-4 rounded size=6px")
+        stm_summary = ui.markdown("").classes("text-sm mt-2")
+        stm_window = ui.column().classes("w-full gap-1 text-xs mt-2")
 
-        ui.separator().classes("my-2")
-        ui.label("Long-term memory (LTM)").classes("font-bold")
-        ltm_box = ui.column().classes("w-full gap-1 text-sm")
+        ui.separator().classes("my-3")
+        ui.label("Long-term memory").classes("font-bold text-cyan-300")
+        ltm_box = ui.column().classes("w-full gap-2 text-sm")
 
-        ui.separator().classes("my-2")
-        ui.label("Node trace (latest turn first)").classes("font-bold")
-        trace_box = ui.column().classes("w-full gap-1 text-xs font-mono")
+        ui.separator().classes("my-3")
+        ui.label("Recent turns").classes("font-bold text-slate-300")
+        trace_box = ui.column().classes("w-full gap-1 text-xs")
 
-    # ---------------- Centre: chat ----------------
-    with ui.column().classes("w-full max-w-3xl mx-auto h-screen flex flex-col flex-nowrap overflow-hidden"):
-        ui.label("Conversation").classes("text-sm text-gray-500 shrink-0")
-        # min-h-0 lets this box shrink and scroll; without it the long history pushes the input off-screen.
-        chat_box = ui.column().classes("w-full flex-grow min-h-0 overflow-auto gap-2")
-        with ui.row().classes("w-full items-center shrink-0"):
-            inp = ui.input(placeholder="Type a message...").classes("flex-grow").props("outlined")
-            send_btn = ui.button("Send", icon="send")
+    # ---------------- Centre: pipeline + chat ----------------
+    with ui.column().classes("w-full max-w-3xl mx-auto h-screen flex flex-col flex-nowrap overflow-hidden p-4"):
+        pipeline_row = ui.row().classes("w-full items-center justify-center gap-2 shrink-0")
+        pipeline_chips: dict[str, ui.label] = {}
+        with pipeline_row:
+            for name in PIPELINE:
+                pipeline_chips[name] = ui.label(PIPELINE_LABELS[name]).classes("node-chip")
+        status_label = ui.label("").classes("text-xs text-slate-400 text-center w-full shrink-0")
+
+        # min-h-0 lets this box shrink and scroll instead of pushing the input off-screen.
+        chat_box = ui.column().classes("w-full flex-grow min-h-0 overflow-auto gap-3 py-3")
+        with ui.row().classes("w-full items-center shrink-0 glass p-2 no-wrap"):
+            inp = ui.input(placeholder="Ask anything… your memory is listening").classes("flex-grow").props(
+                "borderless dark"
+            )
+            send_btn = ui.button(icon="send").props("round unelevated color=deep-purple-6")
 
     # ---------------- Renderers ----------------
+    def reset_pipeline() -> None:
+        for chip in pipeline_chips.values():
+            chip.classes(replace="node-chip")
+
+    def mark_node(node: str) -> None:
+        """Node `node` started: earlier nodes are done, this one is active."""
+        idx = PIPELINE.index(node) if node in PIPELINE else -1
+        for i, name in enumerate(PIPELINE):
+            if idx < 0:
+                break
+            if i < idx:
+                pipeline_chips[name].classes(replace="node-chip done")
+            elif i == idx:
+                pipeline_chips[name].classes(replace="node-chip active")
+
+    def finish_pipeline(ran: list[str]) -> None:
+        for name in PIPELINE:
+            if name in ran:
+                pipeline_chips[name].classes(replace="node-chip done")
+            else:
+                pipeline_chips[name].classes(replace="node-chip")
+
     def render_threads() -> None:
         threads_box.clear()
         rows = list_threads(session["user_id"])
         with threads_box:
             if not rows:
-                ui.label("No threads yet").classes("text-xs text-gray-400")
+                ui.label("No threads yet").classes("text-xs text-slate-500")
             for row in rows:
                 active = row["thread_id"] == session["thread_id"]
-                ui.button(
+                btn = ui.button(
                     row.get("title", "(untitled)"),
                     on_click=lambda _=None, tid=row["thread_id"]: load_thread(tid),
-                ).props(f"flat align=left no-caps {'color=primary' if active else ''}").classes(
-                    "w-full text-left"
-                )
+                ).props("flat align=left no-caps").classes("w-full")
+                if active:
+                    btn.classes(add="bg-violet-900/40 text-violet-200")
 
     def render_ltm(facts: dict[str, str], new_keys: set[str] | None = None) -> None:
         ltm_box.clear()
         new_keys = new_keys or set()
         with ltm_box:
             if not facts:
-                ui.label("No facts stored for this user yet").classes("text-xs text-gray-400")
+                ui.label("Nothing remembered about this user yet").classes("text-xs text-slate-500")
             for key, text in facts.items():
-                if key in new_keys:
-                    ui.label(f"+ {text}  (added this turn)").classes("text-green-700 font-semibold")
-                else:
-                    ui.label(f"• {text}")
+                is_new = key in new_keys
+                with ui.card().classes(
+                    "glass w-full p-3 " + ("fact-new" if is_new else "")
+                ).props("flat"):
+                    with ui.row().classes("items-center no-wrap"):
+                        ui.label(text).classes("flex-grow")
+                        if is_new:
+                            ui.badge("NEW", color="green")
 
     def render_stm(state: dict) -> None:
         msgs = state.get("messages", [])
-        stm_count.set_text(f"{len(msgs)} messages in the thread window")
-        stm_summary.set_content(state.get("summary") or "_No summary yet (created after 6 messages)._")
+        n = len(msgs)
+        stm_progress.set_value(min(n / SUMMARY_TRIGGER, 1.0))
+        stm_count.set_text(f"{n} messages in the window · summary at {SUMMARY_TRIGGER}")
+        stm_summary.set_content(state.get("summary") or "_No summary yet._")
         stm_window.clear()
         with stm_window:
             for m in msgs:
-                role = "AI" if isinstance(m, AIMessage) else "You" if isinstance(m, HumanMessage) else type(m).__name__
-                content = str(m.content).replace("\n", " ")[:80]
-                ui.label(f"{role}: {content}")
+                is_ai = isinstance(m, AIMessage)
+                is_user = isinstance(m, HumanMessage)
+                if not (is_ai or is_user):
+                    continue
+                color = "text-cyan-300" if is_ai else "text-violet-300"
+                who = "AI" if is_ai else "You"
+                content = str(m.content).replace("\n", " ")[:70]
+                ui.label(f"{who} · {content}").classes(f"{color} truncate w-full")
 
     def render_trace(turns: deque) -> None:
         trace_box.clear()
         with trace_box:
             if not turns:
-                ui.label("Send a message to see the nodes that run").classes("text-gray-400")
+                ui.label("Send a message to see the path through the graph").classes("text-slate-500")
             for i, (when, nodes, summarized) in enumerate(reversed(turns)):
-                ui.label(f"{when}  {' → '.join(nodes)}").classes("font-semibold" if i == 0 else "")
-                if summarized:
-                    ui.label("   summarize ran: STM condensed into summary").classes("text-orange-700")
+                with ui.row().classes("items-center gap-1 no-wrap"):
+                    ui.label(when).classes("text-slate-400 font-mono mr-1")
+                    for node in nodes:
+                        ui.label(PIPELINE_LABELS.get(node, node)).classes("node-chip done text-[10px]")
+                if summarized and i == 0:
+                    ui.label("STM condensed into a summary this turn").classes("text-orange-300 italic")
 
     def render_chat_messages(messages) -> None:
         chat_box.clear()
@@ -226,15 +373,23 @@ async def index():
 
     # ---------------- Actions ----------------
     async def load_thread(tid: str) -> None:
+        if session["busy"]:
+            return
         session["thread_id"] = tid
         state = await asyncio.to_thread(thread_state, session["user_id"], tid)
         render_chat_messages(state.get("messages", []))
+        reset_pipeline()
+        status_label.set_text("")
         render_trace(traces.get(tid, deque()))
         refresh_all(state)
 
     async def new_thread() -> None:
+        if session["busy"]:
+            return
         session["thread_id"] = new_thread_id()
         chat_box.clear()
+        reset_pipeline()
+        status_label.set_text("")
         render_trace(deque())
         refresh_all({})
 
@@ -244,47 +399,95 @@ async def index():
 
     async def send() -> None:
         text = (inp.value or "").strip()
-        if not text:
+        if not text or session["busy"]:
             return
         inp.value = ""
+        session["busy"] = True
+        send_btn.disable()
         user_id, thread_id = session["user_id"], session["thread_id"]
 
         with chat_box:
             ui.chat_message(text, name="You", sent=True)
-        send_btn.disable()
+            bubble = ui.chat_message(name="AI", sent=False)
+            with bubble:
+                typing = ui.html('<div class="typing"><span></span><span></span><span></span></div>')
+                reply = ui.markdown("").classes("caret hidden")
+        reset_pipeline()
+        status_label.set_text("thinking…")
+
+        ran: list[str] = []
+        buffer = ""
+        last_paint = 0.0
+        result = None
+        error = None
+
         try:
             await asyncio.to_thread(register_thread, user_id, thread_id, text)
-            result = await asyncio.to_thread(run_turn, user_id, thread_id, text)
-        except Exception as exc:  # show the error in the chat instead of crashing the page
-            with chat_box:
-                ui.chat_message(f"Error: {exc}", name="System", sent=False)
-            return
-        finally:
-            send_btn.enable()
+        except Exception as exc:
+            error = str(exc)
 
-        with chat_box:
-            ui.chat_message(result["answer"], name="AI", sent=False)
+        if error is None:
+            events: queue.Queue = queue.Queue()
+            worker = asyncio.create_task(
+                asyncio.to_thread(stream_turn, user_id, thread_id, text, events)
+            )
+            while True:
+                kind, payload = await asyncio.to_thread(events.get)
+                if kind == "node":
+                    if payload not in ran:
+                        ran.append(payload)
+                    mark_node(payload)
+                    status_label.set_text(f"running {PIPELINE_LABELS.get(payload, payload)}…")
+                elif kind == "token":
+                    buffer += payload
+                    typing.set_visibility(False)
+                    reply.classes(remove="hidden", add="caret")
+                    now = time.monotonic()
+                    if now - last_paint > 0.05:  # throttle re-rendering
+                        reply.set_content(buffer)
+                        last_paint = now
+                elif kind == "done":
+                    result = payload
+                    break
+                elif kind == "error":
+                    error = payload
+                    break
+            await worker
+
+        # ---- finish the turn ----
+        typing.set_visibility(False)
+        reply.classes(remove="caret")
+        session["busy"] = False
+        send_btn.enable()
+        status_label.set_text("")
+
+        if error is not None:
+            reply.classes(remove="hidden")
+            reply.set_content(f"⚠️ {error}")
+            finish_pipeline(ran)
+            return
+
+        reply.classes(remove="hidden")
+        reply.set_content(buffer)  # final, un-throttled text
+        finish_pipeline(ran)
 
         turns = traces.setdefault(thread_id, deque(maxlen=10))
         turns.append((datetime.now().strftime("%H:%M:%S"), result["trace"], result["summarized"]))
         render_trace(turns)
-
-        state = {"messages": result["messages"], "summary": result["summary"]}
-        render_stm(state)
-        render_ltm(result["facts"], set(result["new_facts"]))
+        render_stm({"messages": result["messages"], "summary": result["summary"]})
+        render_ltm(result["facts"], result["new_facts"])
         render_threads()
 
     send_btn.on_click(send)
     inp.on("keydown.enter", send)
     user_input.on_value_change(on_user_change)
 
-    # Initial render
     refresh_all({})
 
 
 if __name__ in {"__main__", "__mp_main__"}:
     try:
         init_backend()
-        ui.run(title="Memory Chat", port=8080, reload=False)
+        ui.run(title="Memory Chat", port=8080, reload=False, dark=True)
     finally:
         stack.close()
