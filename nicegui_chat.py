@@ -170,8 +170,9 @@ def init_backend() -> None:
 
 
 def delete_thread_data(user_id: str, thread_id: str) -> None:
-    """Remove a thread: its registry entry and its STM checkpoints. LTM facts are kept."""
+    """Remove a thread: registry entry, full transcript and STM checkpoints. LTM facts are kept."""
     store.delete(("user", user_id, "threads"), thread_id)
+    store.delete(("user", user_id, "transcript"), thread_id)
     checkpointer.delete_thread(thread_id)
 
 
@@ -191,6 +192,22 @@ def register_thread(user_id: str, thread_id: str, first_text: str) -> None:
     existing = store.get(ns, thread_id)
     title = existing.value.get("title") if existing else first_text[:60]
     store.put(ns, thread_id, {"title": title, "updated": datetime.now().isoformat(timespec="seconds")})
+
+
+def load_transcript(user_id: str, thread_id: str) -> list[dict] | None:
+    """Full chat history for display: [{"role": "user"|"ai", "text": ...}], or None if never saved."""
+    item = store.get(("user", user_id, "transcript"), thread_id)
+    return item.value.get("items", []) if item else None
+
+
+def append_transcript(user_id: str, thread_id: str, role: str, text: str) -> None:
+    """Keep the whole conversation for the UI. The agent's STM window is trimmed by summarization,
+    so the chat view must not be rebuilt from it."""
+    ns = ("user", user_id, "transcript")
+    item = store.get(ns, thread_id)
+    items = item.value.get("items", []) if item else []
+    items.append({"role": role, "text": text})
+    store.put(ns, thread_id, {"items": items})
 
 
 def thread_state(user_id: str, thread_id: str) -> dict:
@@ -416,14 +433,15 @@ async def index():
                 if summarized and i == 0:
                     ui.label("STM condensed into a summary this turn").classes("text-orange-300 italic")
 
-    def render_chat_messages(messages) -> None:
+    def render_chat_messages(items: list[dict]) -> None:
         chat_box.clear()
         with chat_box:
-            for m in messages:
-                if isinstance(m, HumanMessage):
-                    ui.chat_message(str(m.content), name="You", sent=True)
-                elif isinstance(m, AIMessage):
-                    ui.chat_message(str(m.content), name="AI", sent=False)
+            for it in items:
+                if it["role"] == "user":
+                    ui.chat_message(it["text"], name="You", sent=True)
+                else:
+                    with ui.chat_message(name="AI", sent=False):
+                        ui.markdown(it["text"])  # render AI replies as Markdown, like the live stream
 
     def refresh_all(state: dict | None = None, new_keys: set[str] | None = None) -> None:
         user_id = session["user_id"]
@@ -438,9 +456,16 @@ async def index():
             return
         session["thread_id"] = tid
         state = await asyncio.to_thread(thread_state, session["user_id"], tid)
-        render_chat_messages(state.get("messages", []))
-        ai_msgs = [m for m in state.get("messages", []) if isinstance(m, AIMessage)]
-        session["last_answer"] = str(ai_msgs[-1].content) if ai_msgs else ""
+        items = await asyncio.to_thread(load_transcript, session["user_id"], tid)
+        if items is None:  # thread created before transcripts were saved: fall back to the agent's window
+            items = [
+                {"role": "user" if isinstance(m, HumanMessage) else "ai", "text": str(m.content)}
+                for m in state.get("messages", [])
+                if isinstance(m, (HumanMessage, AIMessage))
+            ]
+        render_chat_messages(items)
+        ai_items = [it for it in items if it["role"] == "ai"]
+        session["last_answer"] = ai_items[-1]["text"] if ai_items else ""
         reset_pipeline()
         status_label.set_text("")
         render_trace(traces.get(tid, deque()))
@@ -502,7 +527,8 @@ async def index():
         finally:
             translate_btn.enable()
         with chat_box:
-            ui.chat_message(hindi, name="हिन्दी अनुवाद", sent=False)
+            with ui.chat_message(name="हिन्दी अनुवाद", sent=False):
+                ui.markdown(hindi)
 
     translate_btn.on_click(translate_last)
 
@@ -532,6 +558,7 @@ async def index():
 
         try:
             await asyncio.to_thread(register_thread, user_id, thread_id, text)
+            await asyncio.to_thread(append_transcript, user_id, thread_id, "user", text)
         except Exception as exc:
             error = str(exc)
 
@@ -579,6 +606,7 @@ async def index():
         reply.classes(remove="hidden")
         reply.set_content(buffer)  # final, un-throttled text
         session["last_answer"] = buffer
+        await asyncio.to_thread(append_transcript, user_id, thread_id, "ai", buffer)
         finish_pipeline(ran)
 
         turns = traces.setdefault(thread_id, deque(maxlen=10))
