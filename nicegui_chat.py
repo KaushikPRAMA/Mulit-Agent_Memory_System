@@ -28,10 +28,12 @@ from contextlib import ExitStack
 from datetime import datetime
 
 from langchain_core.messages import AIMessage, HumanMessage
+from langchain_groq import ChatGroq
 from nicegui import ui
 
 from combined_memory_agents import (
     DB_URI,
+    MODEL_NAME,
     SUMMARY_TRIGGER,
     PostgresSaver,
     PostgresStore,
@@ -135,6 +137,10 @@ body {
 .q-message-received .nicegui-markdown th,
 .q-message-received .nicegui-markdown td { border: 1px solid #cbd5e1; padding: 4px 8px; }
 .q-message-name { color: #c4b5fd !important; font-weight: 600; }
+/* Thread rows: the delete (×) button is hidden until the row is hovered */
+.thread-row .del-btn { opacity: 0; transition: opacity .2s ease; }
+.thread-row:hover .del-btn { opacity: 1; }
+.thread-row .del-btn:hover { color: #f87171 !important; }
 .gradient-title {
   background: linear-gradient(90deg,#a78bfa,#22d3ee);
   -webkit-background-clip: text; background-clip: text; color: transparent;
@@ -163,6 +169,12 @@ def init_backend() -> None:
     graph = build_graph(store, checkpointer)
 
 
+def delete_thread_data(user_id: str, thread_id: str) -> None:
+    """Remove a thread: its registry entry and its STM checkpoints. LTM facts are kept."""
+    store.delete(("user", user_id, "threads"), thread_id)
+    checkpointer.delete_thread(thread_id)
+
+
 def ltm_facts(user_id: str) -> dict[str, str]:
     items = store.search(("user", user_id, "details"))
     return {it.key: it.value.get("data", "") for it in items}
@@ -184,6 +196,19 @@ def register_thread(user_id: str, thread_id: str, first_text: str) -> None:
 def thread_state(user_id: str, thread_id: str) -> dict:
     config = {"configurable": {"thread_id": thread_id, "user_id": user_id}}
     return graph.get_state(config).values or {}
+
+
+translate_llm = ChatGroq(model=MODEL_NAME, temperature=0)
+
+
+def translate_to_hindi(text: str) -> str:
+    """Translate one reply into Hindi. Runs outside the agent graph, on demand."""
+    prompt = (
+        "Translate the following text to Hindi.\n"
+        "Keep it natural and clear. Do not add extra content.\n\n"
+        f"Text:\n{text}"
+    )
+    return translate_llm.invoke(prompt).content
 
 
 def stream_turn(user_id: str, thread_id: str, text: str, events: queue.Queue) -> None:
@@ -240,7 +265,7 @@ def new_thread_id() -> str:
 
 @ui.page("/")
 async def index():
-    session = {"user_id": "u1", "thread_id": new_thread_id(), "busy": False}
+    session = {"user_id": "u1", "thread_id": new_thread_id(), "busy": False, "last_answer": ""}
 
     # ---------------- Left drawer: users and threads ----------------
     with ui.left_drawer(value=True).classes("glass m-3 p-4 w-72"):
@@ -284,7 +309,21 @@ async def index():
             inp = ui.input(placeholder="Ask anything… your memory is listening").classes("flex-grow").props(
                 "borderless dark"
             )
+            translate_btn = ui.button("हिन्दी", icon="translate").props(
+                "flat no-caps color=deep-purple-2"
+            ).tooltip("Translate the last reply to Hindi")
             send_btn = ui.button(icon="send").props("round unelevated color=deep-purple-6")
+
+    # Confirmation before a thread is deleted (it cannot be undone).
+    pending_delete: dict = {"tid": None}
+    with ui.dialog() as delete_dialog, ui.card().classes("glass p-5"):
+        ui.label("Delete this thread?").classes("text-lg font-bold text-violet-200")
+        ui.label("Its chat and summary are removed. Facts remembered about you are kept.").classes(
+            "text-sm text-slate-300"
+        )
+        with ui.row().classes("w-full justify-end gap-2 mt-3"):
+            ui.button("Cancel", on_click=delete_dialog.close).props("flat no-caps")
+            ui.button("Delete", on_click=lambda: confirm_delete()).props("unelevated no-caps color=red-7")
 
     # ---------------- Renderers ----------------
     def reset_pipeline() -> None:
@@ -316,13 +355,19 @@ async def index():
             if not rows:
                 ui.label("No threads yet").classes("text-xs text-slate-500")
             for row in rows:
-                active = row["thread_id"] == session["thread_id"]
-                btn = ui.button(
-                    row.get("title", "(untitled)"),
-                    on_click=lambda _=None, tid=row["thread_id"]: load_thread(tid),
-                ).props("flat align=left no-caps").classes("w-full")
-                if active:
-                    btn.classes(add="bg-violet-900/40 text-violet-200")
+                tid = row["thread_id"]
+                active = tid == session["thread_id"]
+                with ui.row().classes("thread-row w-full items-center no-wrap gap-0"):
+                    btn = ui.button(
+                        row.get("title", "(untitled)"),
+                        on_click=lambda _=None, tid=tid: load_thread(tid),
+                    ).props("flat align=left no-caps").classes("flex-grow min-w-0")
+                    if active:
+                        btn.classes(add="bg-violet-900/40 text-violet-200")
+                    ui.button(
+                        icon="close",
+                        on_click=lambda _=None, tid=tid: ask_delete(tid),
+                    ).props("flat round dense size=sm color=grey-5").classes("del-btn shrink-0")
 
     def render_ltm(facts: dict[str, str], new_keys: set[str] | None = None) -> None:
         ltm_box.clear()
@@ -394,6 +439,8 @@ async def index():
         session["thread_id"] = tid
         state = await asyncio.to_thread(thread_state, session["user_id"], tid)
         render_chat_messages(state.get("messages", []))
+        ai_msgs = [m for m in state.get("messages", []) if isinstance(m, AIMessage)]
+        session["last_answer"] = str(ai_msgs[-1].content) if ai_msgs else ""
         reset_pipeline()
         status_label.set_text("")
         render_trace(traces.get(tid, deque()))
@@ -403,6 +450,7 @@ async def index():
         if session["busy"]:
             return
         session["thread_id"] = new_thread_id()
+        session["last_answer"] = ""
         chat_box.clear()
         reset_pipeline()
         status_label.set_text("")
@@ -412,6 +460,51 @@ async def index():
     async def on_user_change(e) -> None:
         session["user_id"] = (e.value or "u1").strip() or "u1"
         await new_thread()
+
+    def ask_delete(tid: str) -> None:
+        if session["busy"]:
+            return
+        pending_delete["tid"] = tid
+        delete_dialog.open()
+
+    async def confirm_delete() -> None:
+        tid = pending_delete["tid"]
+        delete_dialog.close()
+        if not tid or session["busy"]:
+            return
+        user_id = session["user_id"]
+        try:
+            await asyncio.to_thread(delete_thread_data, user_id, tid)
+        except Exception as exc:
+            ui.notify(f"Could not delete thread: {exc}", type="negative")
+            return
+        traces.pop(tid, None)
+        pending_delete["tid"] = None
+        ui.notify("Thread deleted", type="positive")
+        if tid == session["thread_id"]:
+            await new_thread()  # deleted the open thread: start a fresh one
+        else:
+            render_threads()
+
+    async def translate_last() -> None:
+        answer = session["last_answer"]
+        if not answer:
+            ui.notify("Nothing to translate yet", type="warning")
+            return
+        if session["busy"]:
+            return
+        translate_btn.disable()
+        try:
+            hindi = await asyncio.to_thread(translate_to_hindi, answer)
+        except Exception as exc:
+            ui.notify(f"Translation failed: {exc}", type="negative")
+            return
+        finally:
+            translate_btn.enable()
+        with chat_box:
+            ui.chat_message(hindi, name="हिन्दी अनुवाद", sent=False)
+
+    translate_btn.on_click(translate_last)
 
     async def send() -> None:
         text = (inp.value or "").strip()
@@ -485,6 +578,7 @@ async def index():
 
         reply.classes(remove="hidden")
         reply.set_content(buffer)  # final, un-throttled text
+        session["last_answer"] = buffer
         finish_pipeline(ran)
 
         turns = traces.setdefault(thread_id, deque(maxlen=10))
