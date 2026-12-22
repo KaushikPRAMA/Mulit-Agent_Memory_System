@@ -113,13 +113,28 @@ body {
   color: #fff !important;
   border-radius: 18px 18px 4px 18px;
 }
+/* AI replies: light card with dark text, so long answers are easy to read on the dark page */
 .q-message-received .q-message-text {
-  background: rgba(30,41,59,.85) !important;
-  color: #e2e8f0 !important;
-  border: 1px solid rgba(148,163,184,.2);
+  background: #f8fafc !important;
+  color: #0f172a !important;
+  border: 1px solid #cbd5e1;
   border-radius: 18px 18px 18px 4px;
+  box-shadow: 0 4px 14px rgba(0,0,0,.25);
+  padding: 12px 16px;
+  line-height: 1.6;
+  font-size: 15px;
 }
-.q-message-name { color: #a5b4fc !important; }
+.q-message-received .nicegui-markdown,
+.q-message-received .nicegui-markdown * { color: #0f172a !important; }
+.q-message-received .nicegui-markdown code {
+  background: #e2e8f0; padding: 1px 5px; border-radius: 4px;
+}
+.q-message-received .nicegui-markdown pre {
+  background: #e2e8f0; padding: 10px; border-radius: 8px; overflow-x: auto;
+}
+.q-message-received .nicegui-markdown th,
+.q-message-received .nicegui-markdown td { border: 1px solid #cbd5e1; padding: 4px 8px; }
+.q-message-name { color: #c4b5fd !important; font-weight: 600; }
 .gradient-title {
   background: linear-gradient(90deg,#a78bfa,#22d3ee);
   -webkit-background-clip: text; background-clip: text; color: transparent;
