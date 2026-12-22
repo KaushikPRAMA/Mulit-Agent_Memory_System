@@ -18,6 +18,7 @@ Run:
 """
 
 import asyncio
+import os
 import queue
 import threading
 import time
@@ -488,6 +489,14 @@ async def index():
 if __name__ in {"__main__", "__mp_main__"}:
     try:
         init_backend()
-        ui.run(title="Memory Chat", port=8080, reload=False, dark=True)
+        # Render sets PORT and needs the server on all interfaces; locally this stays 8080.
+        ui.run(
+            title="Memory Chat",
+            host="0.0.0.0",
+            port=int(os.environ.get("PORT", 8080)),
+            reload=False,
+            dark=True,
+            show=False,
+        )
     finally:
         stack.close()
